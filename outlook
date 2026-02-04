@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""
+Outlook CLI - Microsoft Outlook email client via Microsoft Graph API
+OpenClaw Skill for reading/searching/sending Outlook/Live/Hotmail emails
+
+Author: Abhiram Moturi
+License: MIT
+"""
+
+import os
+import sys
+import json
+import argparse
+import requests
+from urllib.parse import urlencode, parse_qs, urlparse
+from datetime import datetime, timedelta
+
+# Configuration file paths
+CONFIG_DIR = os.path.expanduser("~/.config/outlook-cli")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+TOKEN_FILE = os.path.join(CONFIG_DIR, "tokens.json")
+
+DEFAULT_REDIRECT_URI = "http://localhost:8080/callback"
+TENANT = "common"
+GRAPH_API = "https://graph.microsoft.com/v1.0"
+
+SCOPES = [
+    "https://graph.microsoft.com/Mail.Read",
+    "https://graph.microsoft.com/Mail.ReadWrite",
+    "https://graph.microsoft.com/User.Read",
+    "offline_access"
+]
+
+def ensure_config_dir():
+    """Create config directory if it doesn't exist"""
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+
+def load_config():
+    """Load configuration from file"""
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            return json.load(f)
+    return {}
+
+def save_config(config):
+    """Save configuration to file"""
+    ensure_config_dir()
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f, indent=2)
+    os.chmod(CONFIG_FILE, 0o600)
+
+def load_tokens():
+    """Load tokens from file"""
+    if os.path.exists(TOKEN_FILE):
+        with open(TOKEN_FILE, 'r') as f:
+            return json.load(f)
+    return None
+
+def save_tokens(tokens):
+    """Save tokens to file"""
+    ensure_config_dir()
+    with open(TOKEN_FILE, 'w') as f:
+        json.dump(tokens, f, indent=2)
+    os.chmod(TOKEN_FILE, 0o600)
+
+def get_auth_url(client_id, redirect_uri):
+    """Build the authorization URL"""
+    auth_url = f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize"
+    params = {
+        'client_id': client_id,
+        'response_type': 'code',
+        'redirect_uri': redirect_uri,
+        'scope': ' '.join(SCOPES),
+        'response_mode': 'query'
+    }
+    return f"{auth_url}?{urlencode(params)}"
+
+def exchange_code_for_tokens(client_id, client_secret, auth_code, redirect_uri):
+    """Exchange authorization code for tokens"""
+    token_url = f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token"
+    data = {
+        'client_id': client_id,
+        'client_secret': client_secret,
+        'code': auth_code,
+        'redirect_uri': redirect_uri,
+        'grant_type': 'authorization_code'
+    }
+    
+    response = requests.post(token_url, data=data)
+    if response.status_code == 200:
+        tokens = response.json()
+        tokens['expires_at'] = (datetime.now() + timedelta(seconds=tokens['expires_in'])).isoformat()
+        save_tokens(tokens)
+        return tokens
+    else:
+        raise Exception(f"Token exchange failed: {response.text}")
+
+def refresh_access_token(client_id, client_secret, refresh_token):
+    """Refresh the access token"""
+    token_url = f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token"
+    data = {
+        'client_id': client_id,
+        'client_secret': client_secret,
+        'refresh_token': refresh_token,
+        'grant_type': 'refresh_token'
+    }
+    
+    response = requests.post(token_url, data=data)
+    if response.status_code == 200:
+        tokens = response.json()
+        tokens['expires_at'] = (datetime.now() + timedelta(seconds=tokens['expires_in'])).isoformat()
+        if 'refresh_token' not in tokens:
+            tokens['refresh_token'] = refresh_token
+        save_tokens(tokens)
+        return tokens
+    else:
+        raise Exception(f"Token refresh failed: {response.text}")
+
+def get_valid_access_token(config):
+    """Get a valid access token, refreshing if necessary"""
+    tokens = load_tokens()
+    
+    if not tokens:
+        raise Exception("Not authenticated. Run 'outlook auth' first.")
+    
+    expires_at = datetime.fromisoformat(tokens['expires_at'])
+    if datetime.now() >= expires_at - timedelta(minutes=5):
+        print("Refreshing access token...", file=sys.stderr)
+        tokens = refresh_access_token(config['client_id'], config['client_secret'], tokens['refresh_token'])
+    
+    return tokens['access_token']
+
+def make_api_request(config, endpoint, params=None):
+    """Make authenticated request to Graph API"""
+    access_token = get_valid_access_token(config)
+    headers = {
+        'Authorization': f'Bearer {access_token}',
+        'Content-Type': 'application/json'
+    }
+    
+    url = f"{GRAPH_API}{endpoint}"
+    response = requests.get(url, headers=headers, params=params)
+    
+    if response.status_code == 200:
+        return response.json()
+    else:
+        raise Exception(f"API request failed: {response.status_code} - {response.text}")
+
+def cmd_configure(args):
+    """Configure the client credentials"""
+    if args.client_id and args.client_secret:
+        config = {
+            'client_id': args.client_id,
+            'client_secret': args.client_secret,
+            'redirect_uri': args.redirect_uri or DEFAULT_REDIRECT_URI
+        }
+        save_config(config)
+        print("✓ Configuration saved.")
+    else:
+        # Interactive mode
+        print("Outlook CLI Configuration")
+        print("=" * 50)
+        print("\nGet these from Azure Portal:")
+        print("https://portal.azure.com → App registrations → Your app")
+        print("")
+        client_id = input("Client ID: ").strip()
+        client_secret = input("Client Secret: ").strip()
+        redirect_uri = input(f"Redirect URI [{DEFAULT_REDIRECT_URI}]: ").strip() or DEFAULT_REDIRECT_URI
+        
+        config = {
+            'client_id': client_id,
+            'client_secret': client_secret,
+            'redirect_uri': redirect_uri
+        }
+        save_config(config)
+        print("\n✓ Configuration saved.")
+        print("\nNext step: Run 'outlook auth' to authenticate.")
+
+def cmd_auth(args):
+    """Authenticate with Microsoft"""
+    config = load_config()
+    if not config or 'client_id' not in config:
+        print("Error: Not configured. Run 'outlook configure' first.")
+        sys.exit(1)
+    
+    auth_url = get_auth_url(config['client_id'], config.get('redirect_uri', DEFAULT_REDIRECT_URI))
+    
+    print("=" * 80)
+    print("Microsoft Authentication")
+    print("=" * 80)
+    print("\n1. Visit this URL in your browser:")
+    print(auth_url)
+    print("\n2. Sign in with your Microsoft account")
+    print("3. Grant permissions for email access")
+    print("4. Copy the FULL callback URL (it will show an error page - that's OK)")
+    print("\n" + "=" * 80)
+    
+    callback_url = input("\nPaste callback URL: ").strip()
+    
+    parsed = urlparse(callback_url)
+    params = parse_qs(parsed.query)
+    
+    if 'code' not in params:
+        print("Error: No authorization code found in URL")
+        sys.exit(1)
+    
+    auth_code = params['code'][0]
+    tokens = exchange_code_for_tokens(
+        config['client_id'],
+        config['client_secret'],
+        auth_code,
+        config.get('redirect_uri', DEFAULT_REDIRECT_URI)
+    )
+    print("\n✓ Authentication successful! Tokens saved.")
+
+def cmd_list(args):
+    """List recent emails"""
+    config = load_config()
+    limit = args.limit or 10
+    
+    params = {
+        '$top': limit,
+        '$select': 'subject,from,receivedDateTime,bodyPreview,id,isRead',
+        '$orderby': 'receivedDateTime desc'
+    }
+    
+    result = make_api_request(config, "/me/mailFolders/inbox/messages", params)
+    
+    if not result or 'value' not in result or not result['value']:
+        print("No emails found.")
+        return
+    
+    print(f"\n{'ID':<40} {'Date':<20} {'From':<30} {'Subject'}")
+    print("-" * 120)
+    
+    for email in result['value']:
+        email_id = email['id'][:36]
+        date = email['receivedDateTime'][:19].replace('T', ' ')
+        from_addr = email['from']['emailAddress']['name'][:28] if email.get('from') else 'Unknown'
+        subject = email.get('subject', '(no subject)')[:50]
+        read_status = "✓" if email.get('isRead') else "○"
+        
+        print(f"{read_status} {email_id}  {date}  {from_addr:<30} {subject}")
+
+def cmd_search(args):
+    """Search emails"""
+    config = load_config()
+    query = args.query
+    limit = args.limit or 20
+    
+    # Note: $search doesn't support $orderby in Microsoft Graph
+    params = {
+        '$top': limit,
+        '$select': 'subject,from,receivedDateTime,bodyPreview,id,isRead',
+        '$search': query
+    }
+    
+    result = make_api_request(config, "/me/mailFolders/inbox/messages", params)
+    
+    if not result or 'value' not in result or not result['value']:
+        print(f"No emails found matching '{query}'.")
+        return
+    
+    print(f"\nSearch results for: {query}")
+    print(f"{'ID':<40} {'Date':<20} {'From':<30} {'Subject'}")
+    print("-" * 120)
+    
+    for email in result['value']:
+        email_id = email['id'][:36]
+        date = email['receivedDateTime'][:19].replace('T', ' ')
+        from_addr = email['from']['emailAddress']['name'][:28] if email.get('from') else 'Unknown'
+        subject = email.get('subject', '(no subject)')[:50]
+        read_status = "✓" if email.get('isRead') else "○"
+        
+        print(f"{read_status} {email_id}  {date}  {from_addr:<30} {subject}")
+
+def cmd_read(args):
+    """Read full email by ID"""
+    config = load_config()
+    email_id = args.email_id
+    
+    params = {
+        '$select': 'subject,from,toRecipients,ccRecipients,receivedDateTime,body,bodyPreview,id,isRead,hasAttachments'
+    }
+    
+    result = make_api_request(config, f"/me/messages/{email_id}", params)
+    
+    print("\n" + "=" * 80)
+    print(f"Subject: {result.get('subject', '(no subject)')}")
+    from_name = result['from']['emailAddress']['name'] if result.get('from') else 'Unknown'
+    from_email = result['from']['emailAddress']['address'] if result.get('from') else ''
+    print(f"From: {from_name} <{from_email}>")
+    
+    to_addrs = [r['emailAddress']['address'] for r in result.get('toRecipients', [])]
+    if to_addrs:
+        print(f"To: {', '.join(to_addrs)}")
+    
+    if result.get('ccRecipients'):
+        cc_addrs = [r['emailAddress']['address'] for r in result['ccRecipients']]
+        print(f"CC: {', '.join(cc_addrs)}")
+    
+    print(f"Date: {result['receivedDateTime']}")
+    print(f"Read: {'Yes' if result.get('isRead') else 'No'}")
+    print(f"Attachments: {'Yes' if result.get('hasAttachments') else 'No'}")
+    print("=" * 80)
+    print("\nBody:")
+    
+    # Prefer text content if available
+    body = result.get('body', {})
+    if body.get('contentType') == 'text':
+        print(body.get('content', '(no content)'))
+    else:
+        print(result.get('bodyPreview', '(no preview)'))
+    
+    print("\n" + "=" * 80)
+
+def cmd_send(args):
+    """Send a new email"""
+    config = load_config()
+    
+    # Get body content
+    body_content = ""
+    if args.body_file:
+        if args.body_file == '-':
+            body_content = sys.stdin.read()
+        else:
+            with open(args.body_file, 'r') as f:
+                body_content = f.read()
+    elif args.body:
+        body_content = args.body
+    else:
+        body_content = ""
+    
+    # Build recipient lists
+    def parse_recipients(addr_string):
+        if not addr_string:
+            return []
+        return [{"emailAddress": {"address": addr.strip()}} for addr in addr_string.split(',')]
+    
+    email_data = {
+        "subject": args.subject,
+        "body": {
+            "contentType": "html" if args.html else "text",
+            "content": body_content
+        },
+        "toRecipients": parse_recipients(args.to),
+        "ccRecipients": parse_recipients(args.cc) if args.cc else [],
+        "bccRecipients": parse_recipients(args.bcc) if args.bcc else []
+    }
+    
+    # Send via Graph API
+    access_token = get_valid_access_token(config)
+    headers = {
+        'Authorization': f'Bearer {access_token}',
+        'Content-Type': 'application/json'
+    }
+    
+    response = requests.post(
+        f"{GRAPH_API}/me/sendMail",
+        headers=headers,
+        json={"message": email_data}
+    )
+    
+    if response.status_code == 202:
+        print(f"✓ Email sent successfully to: {args.to}")
+    else:
+        raise Exception(f"Failed to send email: {response.status_code} - {response.text}")
+
+def cmd_reply(args):
+    """Reply to an email"""
+    config = load_config()
+    
+    # Get body content
+    body_content = ""
+    if args.body_file:
+        if args.body_file == '-':
+            body_content = sys.stdin.read()
+        else:
+            with open(args.body_file, 'r') as f:
+                body_content = f.read()
+    elif args.body:
+        body_content = args.body
+    else:
+        print("Error: --body or --body-file required")
+        sys.exit(1)
+    
+    # Reply via Graph API
+    access_token = get_valid_access_token(config)
+    headers = {
+        'Authorization': f'Bearer {access_token}',
+        'Content-Type': 'application/json'
+    }
+    
+    endpoint = f"/me/messages/{args.email_id}/{'replyAll' if args.all else 'reply'}"
+    response = requests.post(
+        f"{GRAPH_API}{endpoint}",
+        headers=headers,
+        json={"comment": body_content}
+    )
+    
+    if response.status_code == 202:
+        print(f"✓ Reply sent successfully")
+    else:
+        raise Exception(f"Failed to send reply: {response.status_code} - {response.text}")
+
+def cmd_status(args):
+    """Show authentication status"""
+    config = load_config()
+    tokens = load_tokens()
+    
+    print("Outlook CLI Status")
+    print("=" * 50)
+    
+    if config:
+        print(f"✓ Configured")
+        print(f"  Client ID: {config['client_id'][:20]}...")
+    else:
+        print("✗ Not configured")
+    
+    if tokens:
+        print(f"✓ Authenticated")
+        expires_at = datetime.fromisoformat(tokens['expires_at'])
+        if datetime.now() < expires_at:
+            print(f"  Token expires: {expires_at.strftime('%Y-%m-%d %H:%M:%S')}")
+        else:
+            print(f"  Token expired (will refresh on next use)")
+    else:
+        print("✗ Not authenticated")
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Outlook CLI - Microsoft Outlook email client',
+        prog='outlook'
+    )
+    subparsers = parser.add_subparsers(dest='command', help='Commands')
+    
+    # configure command
+    configure_parser = subparsers.add_parser('configure', help='Configure Azure credentials')
+    configure_parser.add_argument('--client-id', help='Azure Client ID')
+    configure_parser.add_argument('--client-secret', help='Azure Client Secret')
+    configure_parser.add_argument('--redirect-uri', help='Redirect URI (default: http://localhost:8080/callback)')
+    
+    # auth command
+    auth_parser = subparsers.add_parser('auth', help='Authenticate with Microsoft')
+    
+    # list command
+    list_parser = subparsers.add_parser('list', help='List recent emails')
+    list_parser.add_argument('limit', nargs='?', type=int, help='Number of emails to show (default: 10)')
+    
+    # search command
+    search_parser = subparsers.add_parser('search', help='Search emails')
+    search_parser.add_argument('query', help='Search query')
+    search_parser.add_argument('limit', nargs='?', type=int, help='Number of results (default: 20)')
+    
+    # read command
+    read_parser = subparsers.add_parser('read', help='Read email by ID')
+    read_parser.add_argument('email_id', help='Email ID')
+    
+    # send command
+    send_parser = subparsers.add_parser('send', help='Send a new email')
+    send_parser.add_argument('--to', required=True, help='Recipient email address(es), comma-separated')
+    send_parser.add_argument('--cc', help='CC recipient(s), comma-separated')
+    send_parser.add_argument('--bcc', help='BCC recipient(s), comma-separated')
+    send_parser.add_argument('--subject', '-s', required=True, help='Email subject')
+    send_parser.add_argument('--body', '-b', help='Email body (plain text)')
+    send_parser.add_argument('--body-file', '-f', help='Read body from file (use - for stdin)')
+    send_parser.add_argument('--html', action='store_true', help='Body is HTML')
+    
+    # reply command
+    reply_parser = subparsers.add_parser('reply', help='Reply to an email')
+    reply_parser.add_argument('email_id', help='Email ID to reply to')
+    reply_parser.add_argument('--body', '-b', help='Reply body')
+    reply_parser.add_argument('--body-file', '-f', help='Read body from file')
+    reply_parser.add_argument('--all', '-a', action='store_true', help='Reply to all (include CC)')
+    
+    # status command
+    status_parser = subparsers.add_parser('status', help='Show authentication status')
+    
+    args = parser.parse_args()
+    
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+    
+    try:
+        if args.command == 'configure':
+            cmd_configure(args)
+        elif args.command == 'auth':
+            cmd_auth(args)
+        elif args.command == 'list':
+            cmd_list(args)
+        elif args.command == 'search':
+            cmd_search(args)
+        elif args.command == 'read':
+            cmd_read(args)
+        elif args.command == 'send':
+            cmd_send(args)
+        elif args.command == 'reply':
+            cmd_reply(args)
+        elif args.command == 'status':
+            cmd_status(args)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+if __name__ == '__main__':
+    main()
